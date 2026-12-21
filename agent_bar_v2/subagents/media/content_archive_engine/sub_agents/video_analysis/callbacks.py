@@ -13,9 +13,23 @@
 # limitations under the License.
 
 import os
+import re
 import google.cloud.storage as storage
 from google.adk.agents.callback_context import CallbackContext
 from .config import BUCKET_NAME
+
+
+def _sanitize_display_name(
+    display_name: str, default_stem: str, default_ext: str
+) -> tuple[str, str]:
+    """Strips directory components and unsafe chars from inline display_name."""
+    safe_base = os.path.basename(display_name.replace("\\", "/"))
+    stem, ext = os.path.splitext(safe_base)
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", stem).strip("_") or default_stem
+    safe_ext = (
+        re.sub(r"[^A-Za-z0-9]", "", ext.lstrip(".")) or default_ext
+    )
+    return safe_stem, safe_ext
 
 async def inline_data_processing(callback_context: CallbackContext) -> None:
     """
@@ -32,11 +46,17 @@ async def inline_data_processing(callback_context: CallbackContext) -> None:
                     continue
 
                 filename = ""
+                file_extension = (
+                    re.sub(r"[^A-Za-z0-9]", "", mime_type.split("/")[-1])
+                    or "bin"
+                )
                 if isinstance(part.inline_data.display_name, str):
-                    file_extension = part.inline_data.display_name.split(".")[-1]
-                    safe_basename = os.path.basename(part.inline_data.display_name)
-                    display_name = "_".join(safe_basename.split(".")[:-1])
-                    filename = f"{display_name}_{invocation_id}_{i}.{file_extension}"
+                    display_name, parsed_ext = _sanitize_display_name(
+                        part.inline_data.display_name, "file", file_extension
+                    )
+                    filename = (
+                        f"{display_name}_{invocation_id}_{i}.{parsed_ext}"
+                    )
 
                 if mime_type.startswith("text/"):
                     print("Identified attached text file.")

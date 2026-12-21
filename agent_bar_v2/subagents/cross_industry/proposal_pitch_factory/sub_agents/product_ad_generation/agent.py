@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import re
 import google.cloud.storage as storage
 from google.adk.agents import LlmAgent
 from google.adk.agents.callback_context import CallbackContext
@@ -47,7 +48,14 @@ async def inline_data_processing(callback_context: CallbackContext) -> None:
 
                 if mime_type.startswith("image/"):
                     if isinstance(part.inline_data.display_name, str):
-                        display_name = "_".join(part.inline_data.display_name.split(".")[:-1])
+                        safe_base = os.path.basename(
+                            part.inline_data.display_name.replace("\\", "/")
+                        )
+                        stem, _ = os.path.splitext(safe_base)
+                        display_name = (
+                            re.sub(r"[^A-Za-z0-9_-]", "_", stem).strip("_")
+                            or "image"
+                        )
                     else:
                         display_name = "image"
 

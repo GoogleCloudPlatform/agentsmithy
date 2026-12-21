@@ -13,10 +13,20 @@
 # limitations under the License.
 
 import os
+import re
 from google.cloud import storage
 from google.adk.agents.callback_context import CallbackContext
 
 from .config import BUCKET_NAME
+
+
+def _sanitize_display_stem(
+    display_name: str, default_stem: str = "image"
+) -> str:
+    """Strips directory components and unsafe chars from inline display_name."""
+    safe_base = os.path.basename(display_name.replace("\\", "/"))
+    stem, _ = os.path.splitext(safe_base)
+    return re.sub(r"[^A-Za-z0-9_-]", "_", stem).strip("_") or default_stem
 
 async def inline_data_processing(callback_context: CallbackContext) -> None:
     """
@@ -37,8 +47,8 @@ async def inline_data_processing(callback_context: CallbackContext) -> None:
 
                 if mime_type.startswith("image/"):
                     if isinstance(part.inline_data.display_name, str):
-                        display_name = "_".join(
-                            part.inline_data.display_name.split(".")[:-1]
+                        display_name = _sanitize_display_stem(
+                            part.inline_data.display_name, "image"
                         )
                     else:
                         display_name = "image"

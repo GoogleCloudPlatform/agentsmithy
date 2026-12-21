@@ -16,9 +16,11 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
+from urllib.parse import unquote, urlparse
 import uuid
 
 import google.cloud.storage as storage
@@ -38,6 +40,153 @@ GCS_OUTPUT_PATH = "transcription_agent_output"
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL_VERSION", "gemini-2.5-flash")
 DEFAULT_SPEECH_MODEL = "chirp"
 VALID_STT_MODELS = {"chirp", "chirp_2", "chirp_telephony"}
+
+_INITIAL_BUCKET_NAME = BUCKET_NAME
+_BUCKET_NAME_RE = re.compile(
+    r"\A[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\Z", re.ASCII
+)
+_SAFE_FILENAME_RE = re.compile(
+    r"\A[A-Za-z0-9][A-Za-z0-9._ -]{0,254}\Z", re.ASCII
+)
+
+
+def _normalize_bucket(raw: str | None) -> str:
+    """Normalizes a bucket name or gs:// URI prefix into a plain bucket name."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if cleaned.startswith("gs://"):
+        cleaned = cleaned[5:]
+    cleaned = cleaned.strip("/")
+    if cleaned and _BUCKET_NAME_RE.fullmatch(cleaned):
+        return cleaned
+    return ""
+
+
+def _get_output_bucket() -> str:
+    """Returns server-configured output GCS bucket (fail-closed if unset)."""
+    env_bucket = os.getenv("GCS_BUCKET")
+    if env_bucket is not None:
+        bucket = _normalize_bucket(env_bucket)
+    elif BUCKET_NAME != _INITIAL_BUCKET_NAME:
+        bucket = _normalize_bucket(BUCKET_NAME)
+    else:
+        bucket = ""
+    if not bucket:
+        raise ValueError("GCS_BUCKET is not configured or invalid.")
+    return bucket
+
+
+def _get_allowed_buckets() -> set[str]:
+    """Returns allowlisted GCS buckets for transcription reads (fail-closed)."""
+    explicit = os.getenv("TRANSCRIPTION_ALLOWED_BUCKETS", "").strip()
+    if explicit:
+        return {
+            b for b in (_normalize_bucket(x) for x in explicit.split(",")) if b
+        }
+
+    buckets: set[str] = set()
+    for env_var in (
+        "GCS_BUCKET",
+        "GCS_BUCKET_CAMPAING_MANAGER",
+        "GCS_BUCKET_CAMPAIGN_MANAGER",
+    ):
+        b = _normalize_bucket(os.getenv(env_var))
+        if b:
+            buckets.add(b)
+    if BUCKET_NAME != _INITIAL_BUCKET_NAME:
+        b = _normalize_bucket(BUCKET_NAME)
+        if b:
+            buckets.add(b)
+    return buckets
+
+
+def _validate_safe_filename(name: str, field_name: str = "filename") -> str:
+    """Validates a single-segment local/object filename with no traversal."""
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise ValueError(f"Invalid {field_name}.")
+
+    candidates = [name, unquote(name), unquote(unquote(name))]
+    for candidate in candidates:
+        if any(ch in candidate for ch in ("\x00", "/", "\\", "\r", "\n")):
+            raise ValueError(f"Invalid {field_name}.")
+        if ".." in candidate:
+            raise ValueError(f"Invalid {field_name}.")
+
+    if (
+        os.path.basename(name) != name
+        or name in (".", "..")
+        or not _SAFE_FILENAME_RE.fullmatch(name)
+    ):
+        raise ValueError(f"Invalid {field_name}.")
+    return name
+
+
+def _safe_path_in_dir(base_dir: str, filename: str) -> str:
+    """Joins a validated filename under base_dir with realpath confinement."""
+    safe_name = _validate_safe_filename(filename)
+    real_base = os.path.realpath(base_dir)
+    target = os.path.realpath(os.path.join(real_base, safe_name))
+    if (
+        os.path.commonpath([real_base, target]) != real_base
+        or target == real_base
+        or os.path.dirname(target) != real_base
+    ):
+        raise ValueError("Resolved path escapes target directory.")
+    return target
+
+
+def _validate_gcs_uri(
+    uri: str, allowed_buckets: set[str]
+) -> tuple[str, str, str]:
+    """Validates a gs:// URI against allowlisted buckets and traversal."""
+    if not isinstance(uri, str) or not uri:
+        raise ValueError("Invalid GCS URI.")
+    if any(ch in uri for ch in ("\x00", "\\", "\r", "\n")) or any(
+        ch.isspace() for ch in uri
+    ):
+        raise ValueError("Invalid GCS URI.")
+
+    parsed = urlparse(uri)
+    if parsed.scheme != "gs":
+        raise ValueError("GCS URI must start with 'gs://'.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or "@" in parsed.netloc
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("GCS URI contains disallowed components.")
+
+    bucket_name = parsed.netloc
+    if not _BUCKET_NAME_RE.fullmatch(bucket_name):
+        raise ValueError("Invalid GCS bucket name.")
+
+    if "//" in parsed.path:
+        raise ValueError("GCS URI contains empty path segments.")
+    blob_name = parsed.path.lstrip("/")
+    if not blob_name or blob_name.endswith("/"):
+        raise ValueError("GCS URI must point to a file object.")
+
+    for candidate in (
+        blob_name,
+        unquote(blob_name),
+        unquote(unquote(blob_name)),
+    ):
+        if any(ch in candidate for ch in ("\x00", "\\", "\r", "\n")):
+            raise ValueError("GCS URI contains forbidden characters.")
+        for seg in candidate.split("/"):
+            if seg in ("", ".", ".."):
+                raise ValueError("GCS URI contains invalid path segments.")
+
+    if not allowed_buckets or bucket_name not in allowed_buckets:
+        raise ValueError(
+            f"GCS bucket '{bucket_name}' is not in the allowlist."
+        )
+    return bucket_name, blob_name, f"gs://{bucket_name}/{blob_name}"
 
 
 async def extract_audio(
@@ -60,7 +209,7 @@ async def extract_audio(
     """
     # Use a temporary directory for all local files; it's automatically cleaned up.
     with tempfile.TemporaryDirectory() as temp_dir:
-        storage_client = storage.Client()
+        storage_client = None
         source_file_path = None
 
         try:
@@ -70,7 +219,19 @@ async def extract_audio(
                 artifact_name = filenames[-1]
 
             if artifact_name:
-                video_part = await tool_context.load_artifact(artifact_name)
+                try:
+                    safe_artifact_name = _validate_safe_filename(
+                        artifact_name, "artifact_name"
+                    )
+                except ValueError:
+                    return {
+                        "status": "error",
+                        "message": "Invalid artifact_name.",
+                    }
+
+                video_part = await tool_context.load_artifact(
+                    safe_artifact_name
+                )
                 if (
                     not video_part
                     or not video_part.inline_data
@@ -78,15 +239,27 @@ async def extract_audio(
                 ):
                     return {"status": "error", "message": "No data in artifact."}
 
-                source_file_path = os.path.join(temp_dir, artifact_name)
+                source_file_path = _safe_path_in_dir(
+                    temp_dir, safe_artifact_name
+                )
                 with open(source_file_path, "wb") as f:
                     f.write(video_part.inline_data.data)
 
             elif video_gcs_uri:
-                bucket_name, blob_name = video_gcs_uri[5:].split("/", 1)
-                source_filename = os.path.basename(blob_name)
-                source_file_path = os.path.join(temp_dir, source_filename)
+                try:
+                    bucket_name, blob_name, _ = _validate_gcs_uri(
+                        video_gcs_uri, _get_allowed_buckets()
+                    )
+                    source_filename = _validate_safe_filename(
+                        os.path.basename(blob_name), "video_gcs_uri"
+                    )
+                    source_file_path = _safe_path_in_dir(
+                        temp_dir, source_filename
+                    )
+                except ValueError as e:
+                    return {"status": "error", "message": str(e)}
 
+                storage_client = storage.Client()
                 bucket = storage_client.bucket(bucket_name)
                 blob = bucket.blob(blob_name)
                 blob.download_to_filename(source_file_path)
@@ -98,8 +271,10 @@ async def extract_audio(
 
             # --- Step 2: Extract audio using ffmpeg ---
             base, _ = os.path.splitext(os.path.basename(source_file_path))
-            output_filename = f"{base}.wav"
-            output_file_path = os.path.join(temp_dir, output_filename)
+            output_filename = _validate_safe_filename(
+                f"{base}.wav", "output_filename"
+            )
+            output_file_path = _safe_path_in_dir(temp_dir, output_filename)
 
             subprocess.run(
                 [
@@ -121,7 +296,10 @@ async def extract_audio(
 
             # --- Step 3: Upload the extracted audio file to GCS ---
             gcs_path = f"{GCS_OUTPUT_PATH}/{output_filename}"
-            dest_bucket = storage_client.bucket(BUCKET_NAME)
+            dest_bucket_name = _get_output_bucket()
+            if storage_client is None:
+                storage_client = storage.Client()
+            dest_bucket = storage_client.bucket(dest_bucket_name)
             dest_blob = dest_bucket.blob(gcs_path)
             dest_blob.upload_from_filename(output_file_path)
 
@@ -173,7 +351,14 @@ async def transcribe_batch_gcs_input_inline_output_v2(
     # If a local file (artifact) is provided, upload it to GCS first.
     if artifact_name:
         try:
-            audio_part = await tool_context.load_artifact(artifact_name)
+            safe_artifact_name = _validate_safe_filename(
+                artifact_name, "artifact_name"
+            )
+        except ValueError:
+            return {"status": "error", "message": "Invalid artifact_name."}
+
+        try:
+            audio_part = await tool_context.load_artifact(safe_artifact_name)
 
             # More robust check to ensure audio data exists.
             if (
@@ -188,11 +373,12 @@ async def transcribe_batch_gcs_input_inline_output_v2(
 
             audio_bytes = audio_part.inline_data.data
 
+            dest_bucket_name = _get_output_bucket()
             storage_client = storage.Client()
-            bucket = storage_client.bucket(BUCKET_NAME)
+            bucket = storage_client.bucket(dest_bucket_name)
 
             # Define a clear path for the uploaded file
-            blob_path = f"{GCS_OUTPUT_PATH}/{artifact_name}"
+            blob_path = f"{GCS_OUTPUT_PATH}/{safe_artifact_name}"
             blob = bucket.blob(blob_path)
 
             blob.upload_from_string(
@@ -200,7 +386,7 @@ async def transcribe_batch_gcs_input_inline_output_v2(
             )
 
             # Set the GCS URI to the newly uploaded file.
-            audio_gcs_uri = f"gs://{BUCKET_NAME}/{blob_path}"
+            audio_gcs_uri = f"gs://{dest_bucket_name}/{blob_path}"
 
         except Exception:
             return {
@@ -214,6 +400,13 @@ async def transcribe_batch_gcs_input_inline_output_v2(
             "status": "error",
             "message": "Please provide the audio you want to transcribe by uploading a file or specifying a gs:// URI.",
         }
+
+    try:
+        _, _, audio_gcs_uri = _validate_gcs_uri(
+            audio_gcs_uri, _get_allowed_buckets()
+        )
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
 
     # Validate the selected STT model
     if model not in VALID_STT_MODELS:
@@ -413,18 +606,30 @@ async def write_results_gcs(
             "message": "Invalid output_format. Must be 'txt' or 'pdf'.",
         }
 
-    storage_client = storage.Client()
-    bucket = storage_client.bucket(BUCKET_NAME)
-
-    # Generate a unique filename using UUID
+    # Generate a unique filename or validate the caller-supplied name.
     if not file_name:
         unique_id = uuid.uuid4()
-        file_name = f"output_{unique_id}"
+        safe_file_name = f"output_{unique_id}"
+    else:
+        try:
+            safe_file_name = _validate_safe_filename(file_name, "file_name")
+        except ValueError:
+            return {"status": "error", "message": "Invalid file_name."}
+
+    try:
+        dest_bucket_name = _get_output_bucket()
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
+
+    storage_client = storage.Client()
+    bucket = storage_client.bucket(dest_bucket_name)
 
     try:
         if output_format.lower() == "txt":
             file_extension = ".txt"
-            gcs_blob_name = f"{GCS_OUTPUT_PATH}/{file_name}{file_extension}"
+            gcs_blob_name = (
+                f"{GCS_OUTPUT_PATH}/{safe_file_name}{file_extension}"
+            )
 
             # Create a Blob object and upload string directly to GCS
             blob = bucket.blob(gcs_blob_name)
@@ -437,7 +642,7 @@ async def write_results_gcs(
 
         elif output_format.lower() == "vtt":
             file_extension = ".vtt"
-            gcs_blob_name = f"transcripts/{file_name}{file_extension}"
+            gcs_blob_name = f"transcripts/{safe_file_name}{file_extension}"
 
             # Create a Blob object and upload string directly to GCS
             blob = bucket.blob(gcs_blob_name)
@@ -450,20 +655,18 @@ async def write_results_gcs(
 
         else:
             file_extension = ".pdf"
-            gcs_blob_name = f"transcripts/{file_name}{file_extension}"
+            gcs_blob_name = f"transcripts/{safe_file_name}{file_extension}"
 
-            # Create PDF in-memory (BytesIO) or a temporary local file
-            # For simplicity and robustness with FPDF, let's use a temporary local file
-            # In a serverless environment (e.g., Cloud Functions), ensure /tmp is writable
-            local_temp_file_path = os.path.join("/tmp", f"{file_name}{file_extension}")
-
-            try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                local_temp_file_path = _safe_path_in_dir(
+                    temp_dir, f"{safe_file_name}{file_extension}"
+                )
                 pdf = FPDF()
                 pdf.add_page()
                 pdf.set_font("Arial", size=12)
                 # FPDF's multi_cell handles line breaks automatically
                 pdf.multi_cell(0, 10, txt=transcript)
-                pdf.output(local_temp_file_path)  # Save PDF to a temporary local file
+                pdf.output(local_temp_file_path)
 
                 # Upload the local PDF file to GCS
                 blob = bucket.blob(gcs_blob_name)
@@ -475,10 +678,6 @@ async def write_results_gcs(
                 return {
                     "status": "success",
                 }
-            finally:
-                if os.path.exists(local_temp_file_path):
-                    os.remove(local_temp_file_path)
-                    print("Successfully deleted temporary file.")
     except Exception:
         print("An error occurred.")
         return {"status": "error", "message": "Failed to write results to GCS."}
@@ -506,18 +705,27 @@ async def write_synopsis(
         dictionary: Dictionary containing status and if success the synopsis of the transcript.
     """
     if not transcript and artifact_name:
-        txt_part = await tool_context.load_artifact(artifact_name)
+        try:
+            safe_artifact_name = _validate_safe_filename(
+                artifact_name, "artifact_name"
+            )
+        except ValueError:
+            return {"status": "error", "message": "Invalid artifact_name."}
+        txt_part = await tool_context.load_artifact(safe_artifact_name)
         if txt_part and txt_part.inline_data and txt_part.inline_data.data:
             transcript = txt_part.inline_data.data.decode("utf-8")
     if not transcript and gcs_uri:
         try:
+            bucket_name, blob_name, _ = _validate_gcs_uri(
+                gcs_uri, _get_allowed_buckets()
+            )
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
+        try:
             storage_client = storage.Client()
-            path_parts = gcs_uri[5:].split("/", 1)
-            bucket_name = path_parts[0]
-            blob_name = path_parts[1]
             bucket = storage_client.bucket(bucket_name)
             blob = bucket.blob(blob_name)
-            if blob.name.endswith((".txt")):
+            if blob.name.lower().endswith(".txt"):
                 transcript = blob.download_as_text()
             else:
                 return {

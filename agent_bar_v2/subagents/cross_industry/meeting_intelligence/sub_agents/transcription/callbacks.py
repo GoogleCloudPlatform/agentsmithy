@@ -15,7 +15,21 @@
 """Callbacks for the Transcription Agent."""
 
 import os
+import re
 from google.adk.agents.callback_context import CallbackContext
+
+
+def _sanitize_display_name(
+    display_name: str, default_stem: str, default_ext: str
+) -> tuple[str, str]:
+    """Strips directory components and unsafe chars from inline display_name."""
+    safe_base = os.path.basename(display_name.replace("\\", "/"))
+    stem, ext = os.path.splitext(safe_base)
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", stem).strip("_") or default_stem
+    safe_ext = (
+        re.sub(r"[^A-Za-z0-9]", "", ext.lstrip(".")) or default_ext
+    )
+    return safe_stem, safe_ext
 
 async def inline_data_processing(callback_context: CallbackContext) -> None:
     """
@@ -38,9 +52,9 @@ async def inline_data_processing(callback_context: CallbackContext) -> None:
                     part.inline_data.data, str
                 ):
                     if isinstance(part.inline_data.display_name, str):
-                        file_extension = part.inline_data.display_name.split(".")[-1]
-                        safe_basename = os.path.basename(part.inline_data.display_name)
-                        display_name = "_".join(safe_basename.split(".")[:-1])
+                        display_name, file_extension = _sanitize_display_name(
+                            part.inline_data.display_name, "text", "txt"
+                        )
                         filename = (
                             f"{display_name}_{invocation_id}_{i}.{file_extension}"
                         )
@@ -54,10 +68,16 @@ async def inline_data_processing(callback_context: CallbackContext) -> None:
                     print(f"Set text files in the state variable to: {filename}")
 
                 elif mime_type.startswith("video/"):
-                    file_extension = mime_type.split("/")[-1]
+                    file_extension = (
+                        re.sub(r"[^A-Za-z0-9]", "", mime_type.split("/")[-1])
+                        or "mp4"
+                    )
                     if isinstance(part.inline_data.display_name, str):
-                        safe_basename = os.path.basename(part.inline_data.display_name)
-                        display_name = "_".join(safe_basename.split(".")[:-1])
+                        display_name, _ = _sanitize_display_name(
+                            part.inline_data.display_name,
+                            "video",
+                            file_extension,
+                        )
                     else:
                         display_name = "audio"
                     filename = f"{display_name}_{invocation_id}_{i}.{file_extension}"
@@ -70,10 +90,16 @@ async def inline_data_processing(callback_context: CallbackContext) -> None:
 
                 elif mime_type.startswith("audio/"):
                     # Upload the multimedia data to GCS
-                    file_extension = mime_type.split("/")[-1]
+                    file_extension = (
+                        re.sub(r"[^A-Za-z0-9]", "", mime_type.split("/")[-1])
+                        or "wav"
+                    )
                     if isinstance(part.inline_data.display_name, str):
-                        safe_basename = os.path.basename(part.inline_data.display_name)
-                        display_name = "_".join(safe_basename.split(".")[:-1])
+                        display_name, _ = _sanitize_display_name(
+                            part.inline_data.display_name,
+                            "audio",
+                            file_extension,
+                        )
                     else:
                         display_name = "audio"
                     filename = f"{display_name}_{invocation_id}_{i}.{file_extension}"
