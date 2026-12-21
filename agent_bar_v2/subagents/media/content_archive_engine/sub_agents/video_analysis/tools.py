@@ -18,6 +18,7 @@ import json
 import os
 import re
 import time
+from urllib.parse import unquote, urlparse
 import uuid
 from typing import Dict, List, Optional, Union
 
@@ -33,6 +34,207 @@ from pydantic import BaseModel, Field, RootModel
 
 from .config import PROJECT_ID, LOCATION, BUCKET_NAME
 GCS_OUTPUT_PATH = "video_analysis_agent_output"
+
+_INITIAL_PROJECT_ID = PROJECT_ID
+_INITIAL_BUCKET_NAME = BUCKET_NAME
+
+_PROJECT_ID_RE = re.compile(
+    r"\A[a-z][a-z0-9-]{0,61}[a-z0-9]\Z", re.ASCII
+)
+_BQ_DATASET_RE = re.compile(r"\A[A-Za-z0-9_]{1,1024}\Z", re.ASCII)
+_WRITE_TABLE_NAME_RE = re.compile(
+    r"\Avideo_analysis_[A-Za-z0-9_]{1,64}\Z", re.ASCII
+)
+_BQ_TABLE_ID_RE = re.compile(
+    r"\A([a-z0-9-]+)\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\Z", re.ASCII
+)
+_BUCKET_NAME_RE = re.compile(
+    r"\A[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\Z", re.ASCII
+)
+_SAFE_FILENAME_RE = re.compile(
+    r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z", re.ASCII
+)
+
+
+def _get_project_id() -> str:
+    """Returns server-configured GCP project ID (fail-closed when unset)."""
+    env_project = os.getenv("GOOGLE_CLOUD_PROJECT")
+    if env_project is not None:
+        project_id = env_project.strip()
+    elif PROJECT_ID != _INITIAL_PROJECT_ID and isinstance(PROJECT_ID, str):
+        project_id = PROJECT_ID.strip()
+    else:
+        project_id = ""
+    if not project_id or not _PROJECT_ID_RE.fullmatch(project_id):
+        raise ValueError(
+            "GOOGLE_CLOUD_PROJECT is not configured or invalid."
+        )
+    return project_id
+
+
+def _get_allowed_bq_dataset() -> str:
+    """Returns server-configured BQ dataset from VIDEO_ANALYSIS_BQ_DATASET."""
+    dataset_id = os.getenv("VIDEO_ANALYSIS_BQ_DATASET", "").strip()
+    if not dataset_id or not _BQ_DATASET_RE.fullmatch(dataset_id):
+        raise ValueError(
+            "VIDEO_ANALYSIS_BQ_DATASET is not configured or invalid."
+        )
+    return dataset_id
+
+
+def _validate_write_table_name(table_name: str) -> str:
+    """Validates BigQuery table names against the video_analysis_ prefix."""
+    if not isinstance(table_name, str) or not _WRITE_TABLE_NAME_RE.fullmatch(
+        table_name
+    ):
+        raise ValueError(
+            "Invalid table_name. Must match "
+            "'^video_analysis_[A-Za-z0-9_]{1,64}$'."
+        )
+    return table_name
+
+
+def _validate_bq_table_id(bq_table_id: str) -> tuple[str, str, str]:
+    """Validates bq_table_id and pins project_id/dataset_id to server config."""
+    if not isinstance(bq_table_id, str):
+        raise ValueError(
+            "Invalid BQ Table ID. Expected `project_id.dataset_id.table_id`."
+        )
+    match = _BQ_TABLE_ID_RE.fullmatch(bq_table_id)
+    if not match:
+        raise ValueError(
+            "Invalid BQ Table ID. Expected `project_id.dataset_id.table_id`."
+        )
+    project_id, dataset_id, table_id = match.groups()
+    allowed_project = _get_project_id()
+    if project_id != allowed_project:
+        raise ValueError(
+            f"Access denied: project '{project_id}' is not allowed."
+        )
+    allowed_dataset = _get_allowed_bq_dataset()
+    if dataset_id != allowed_dataset:
+        raise ValueError(
+            f"Access denied: dataset '{dataset_id}' is not allowed."
+        )
+    return allowed_project, allowed_dataset, table_id
+
+
+def _normalize_bucket(raw: str | None) -> str:
+    """Normalizes a bucket name or gs:// prefix into a plain bucket name."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if cleaned.startswith("gs://"):
+        cleaned = cleaned[5:]
+    cleaned = cleaned.strip("/")
+    if cleaned and _BUCKET_NAME_RE.fullmatch(cleaned):
+        return cleaned
+    return ""
+
+
+def _get_output_bucket() -> str:
+    """Returns server-configured GCS output bucket (fail-closed if unset)."""
+    env_bucket = os.getenv("GCS_BUCKET")
+    if env_bucket is not None:
+        bucket = _normalize_bucket(env_bucket)
+    elif BUCKET_NAME != _INITIAL_BUCKET_NAME:
+        bucket = _normalize_bucket(BUCKET_NAME)
+    else:
+        bucket = ""
+    if not bucket:
+        raise ValueError("GCS_BUCKET is not configured or invalid.")
+    return bucket
+
+
+def _get_allowed_buckets() -> set[str]:
+    """Returns allowlisted GCS buckets for video_analysis (fail-closed)."""
+    explicit = os.getenv("VIDEO_ANALYSIS_ALLOWED_BUCKETS", "").strip()
+    if explicit:
+        return {
+            b for b in (_normalize_bucket(x) for x in explicit.split(",")) if b
+        }
+
+    buckets: set[str] = set()
+    for env_var in ("GCS_BUCKET", "GCS_BUCKET_MEETING_INTELLIGENCE"):
+        b = _normalize_bucket(os.getenv(env_var))
+        if b:
+            buckets.add(b)
+    if BUCKET_NAME != _INITIAL_BUCKET_NAME:
+        b = _normalize_bucket(BUCKET_NAME)
+        if b:
+            buckets.add(b)
+    return buckets
+
+
+def _validate_gcs_uri(
+    uri: str, allowed_buckets: set[str]
+) -> tuple[str, str, str]:
+    """Validates a gs:// URI against allowlisted buckets and traversal."""
+    if not isinstance(uri, str) or not uri:
+        raise ValueError("Invalid GCS URI.")
+    if any(ch in uri for ch in ("\x00", "\\", "\r", "\n")) or any(
+        ch.isspace() for ch in uri
+    ):
+        raise ValueError("Invalid GCS URI.")
+
+    parsed = urlparse(uri)
+    if parsed.scheme != "gs":
+        raise ValueError("Invalid GCS URI format. Must start with 'gs://'.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or "@" in parsed.netloc
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("GCS URI contains disallowed components.")
+
+    bucket_name = parsed.netloc
+    if not _BUCKET_NAME_RE.fullmatch(bucket_name):
+        raise ValueError("Invalid GCS bucket name.")
+    if not allowed_buckets or bucket_name not in allowed_buckets:
+        raise ValueError(
+            f"Access denied: GCS bucket '{bucket_name}' is not allowed."
+        )
+
+    if "//" in parsed.path:
+        raise ValueError("GCS URI contains empty path segments.")
+    blob_name = parsed.path.lstrip("/")
+    if not blob_name or blob_name.endswith("/"):
+        raise ValueError("GCS URI must reference a file object.")
+
+    for candidate in (
+        blob_name,
+        unquote(blob_name),
+        unquote(unquote(blob_name)),
+    ):
+        if any(ch in candidate for ch in ("\x00", "\\", "\r", "\n")):
+            raise ValueError("GCS URI contains forbidden characters.")
+        for seg in candidate.split("/"):
+            if seg in ("", ".", ".."):
+                raise ValueError("GCS URI contains invalid path segments.")
+
+    return bucket_name, blob_name, f"gs://{bucket_name}/{blob_name}"
+
+
+def _validate_safe_filename(name: str) -> str:
+    """Validates a single-segment object filename with no traversal."""
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise ValueError("Invalid file_name.")
+    for candidate in (name, unquote(name), unquote(unquote(name))):
+        if any(ch in candidate for ch in ("\x00", "/", "\\", "\r", "\n")):
+            raise ValueError("Invalid file_name.")
+        if ".." in candidate:
+            raise ValueError("Invalid file_name.")
+    if (
+        os.path.basename(name) != name
+        or name in (".", "..")
+        or not _SAFE_FILENAME_RE.fullmatch(name)
+    ):
+        raise ValueError("Invalid file_name.")
+    return name
 
 
 def input_processing_helper(
@@ -63,21 +265,19 @@ def input_processing_helper(
         return ("success", json_string)
 
     elif gcs_uri:
-        # Validate GCS URI provided
-        if not gcs_uri.startswith("gs://") or gcs_uri.count("/") < 3:
-            return (
-                "error",
-                "Invalid GCS URI format. Must be 'gs://bucket-name/path/to/file.json'.",
+        # Validate GCS URI provided against allowlisted buckets.
+        try:
+            bucket_name, blob_name, _ = _validate_gcs_uri(
+                gcs_uri, _get_allowed_buckets()
             )
-        path_parts = gcs_uri[5:].split("/", 1)
-        bucket_name = path_parts[0]
-        blob_name = path_parts[1]
+        except ValueError as e:
+            return ("error", str(e))
+        if not blob_name.lower().endswith(".json"):
+            return ("error", "Invalid file type. The file must be JSON.")
         try:
             gcs_client = storage.Client()
             bucket = gcs_client.bucket(bucket_name)
             blob = bucket.blob(blob_name)
-            if not blob_name.lower().endswith(".json"):
-                return ("error", "Invalid file type. The file must be JSON.")
             # Check if the blob exists
             if not blob.exists():
                 return ("error", "Invalid GCS URI.")
@@ -86,16 +286,13 @@ def input_processing_helper(
         except Exception:
             return ("error", "Error when reading the file from GCS")
     elif bq_table_id:
-        match = re.fullmatch(
-            r"([a-z0-9-]+)\.([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)", bq_table_id
-        )
-        if match:
-            project_id, dataset_id, table_id = match.groups()
-        else:
-            return (
-                "error",
-                "Invlid GQ Table ID. The Table ID must have format `project_id.dataset_id.table_id`",
+        try:
+            project_id, dataset_id, table_id = _validate_bq_table_id(
+                bq_table_id
             )
+        except ValueError as e:
+            return ("error", str(e))
+
         bq_client = bigquery.Client(project=project_id)
         table_ref = bq_client.dataset(dataset_id).table(table_id)
 
@@ -193,6 +390,14 @@ async def scene_analysis(
             "status": "error",
             "message": "Please provide the video file you want to run scene analysis on.",
         }
+
+    try:
+        allowed_buckets = _get_allowed_buckets()
+        _, _, video_gcs_uri = _validate_gcs_uri(video_gcs_uri, allowed_buckets)
+        if vtt_gcs_uri:
+            _, _, vtt_gcs_uri = _validate_gcs_uri(vtt_gcs_uri, allowed_buckets)
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
 
     if artifact_name_vtt:
         print("Identified VTT artifact")
@@ -435,7 +640,17 @@ async def write_json_to_bigquery(
         The success message contains the dataset and table information where the data was written to.
     """
 
-    client = bigquery.Client(project=PROJECT_ID)
+    try:
+        allowed_project = _get_project_id()
+        allowed_dataset = _get_allowed_bq_dataset()
+        if not isinstance(dataset_id, str) or dataset_id != allowed_dataset:
+            raise ValueError(
+                f"Access denied: dataset '{dataset_id}' is not allowed."
+            )
+        safe_table_name = _validate_write_table_name(table_name)
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
+
     # Set table schema for each data type
     if data_type == "shot_analysis":
         schema = [
@@ -522,9 +737,11 @@ async def write_json_to_bigquery(
             "message": "I can only write scene analysis, shot analysis, content categorization or entity analysis results to BQ.",
         }
 
+    client = bigquery.Client(project=allowed_project)
+
     try:
         # Check if dataset exists
-        dataset_ref = client.dataset(dataset_id)
+        dataset_ref = client.dataset(allowed_dataset)
         client.get_dataset(dataset_ref)
     except NotFound:
         dataset = bigquery.Dataset(dataset_ref)
@@ -537,10 +754,10 @@ async def write_json_to_bigquery(
         except GoogleCloudError:
             return {
                 "status": "error",
-                "message": f"Failed to create dataset '{dataset_id}'",
+                "message": f"Failed to create dataset '{allowed_dataset}'",
             }
 
-    table_ref = client.dataset(dataset_id).table(table_name)
+    table_ref = client.dataset(allowed_dataset).table(safe_table_name)
     try:
         # Check if table exists
         client.get_table(table_ref)
@@ -552,10 +769,16 @@ async def write_json_to_bigquery(
         except GoogleCloudError:
             return {
                 "status": "error",
-                "message": f"Failed to create table '{table_name}' in dataset '{dataset_id}'",
+                "message": (
+                    f"Failed to create table '{safe_table_name}' "
+                    f"in dataset '{allowed_dataset}'"
+                ),
             }
     except GoogleCloudError:
-        return {"status": "error", "message": f"Failed to access table '{table_name}'"}
+        return {
+            "status": "error",
+            "message": f"Failed to access table '{safe_table_name}'",
+        }
 
     if not match:
         return {
@@ -591,7 +814,10 @@ async def write_json_to_bigquery(
         return {"status": "error", "message": f"Failed to insert rows: {errors}"}
     return {
         "status": "success",
-        "message": f"The information has been written to `{PROJECT_ID}.{dataset_id}.{table_name}`",
+        "message": (
+            "The information has been written to "
+            f"`{allowed_project}.{allowed_dataset}.{safe_table_name}`"
+        ),
     }
 
 
@@ -603,26 +829,41 @@ async def write_results_gcs(content: str, file_name: str) -> dict:
     Returns:
         dict: Dictionary indicating status and in case of success returns GCS URI of the file.
     """
-    storage_client = storage.Client()
-    bucket = storage_client.bucket(BUCKET_NAME)
-
-    # Generate a unique filename using UUID
+    # Generate a unique filename using UUID or validate caller-supplied name.
     if not file_name:
         unique_id = uuid.uuid4()
-        file_name = f"output_{unique_id}"
+        safe_file_name = f"output_{unique_id}"
+    else:
+        try:
+            safe_file_name = _validate_safe_filename(file_name)
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
+
+    try:
+        dest_bucket_name = _get_output_bucket()
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
+
+    storage_client = storage.Client()
+    bucket = storage_client.bucket(dest_bucket_name)
 
     try:
         _ = json.loads(content)
         file_extension = ""
-        if ".json" not in file_name:
+        if not safe_file_name.endswith(".json"):
             file_extension = ".json"
-        gcs_blob_name = f"video_analysis_agent_output/{file_name}{file_extension}"
+        gcs_blob_name = (
+            f"video_analysis_agent_output/{safe_file_name}{file_extension}"
+        )
 
         # Create a Blob object and upload string directly to GCS
         blob = bucket.blob(gcs_blob_name)
         blob.upload_from_string(content, content_type="application/json")
 
-        return {"status": "success", "gcs_uri": f"gs://{BUCKET_NAME}/{gcs_blob_name}"}
+        return {
+            "status": "success",
+            "gcs_uri": f"gs://{dest_bucket_name}/{gcs_blob_name}",
+        }
     except json.JSONDecodeError:
         return {
             "status": "error",
@@ -722,6 +963,13 @@ async def shot_analysis(
             "status": "error",
             "message": "Provide the GCS URI to the video you want to run your scene analysis on or upload the video locally.",
         }
+
+    try:
+        _, _, video_gcs_uri = _validate_gcs_uri(
+            video_gcs_uri, _get_allowed_buckets()
+        )
+    except ValueError as e:
+        return {"status": "error", "message": str(e)}
 
     video_client = videointelligence.VideoIntelligenceServiceClient()
     features = [videointelligence.Feature.SHOT_CHANGE_DETECTION]
@@ -1030,21 +1278,24 @@ async def content_categorization(
             "message": "Provide the scene information or the video to be able to generate content categorization",
         }
 
+    if video_gcs_uri:
+        try:
+            _, _, video_gcs_uri = _validate_gcs_uri(
+                video_gcs_uri, _get_allowed_buckets()
+            )
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
+
     if scene_analysis_bq_table_id:
-        match = re.fullmatch(
-            r"([a-z0-9-]+)\.([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)",
-            scene_analysis_bq_table_id,
-        )
-        if match:
-            project_id, dataset_id, table_id = match.groups()
-        else:
-            return {
-                "status": "error",
-                "message": "Invlid BQ Table ID. The Table ID must have format `project_id.dataset_id.table_id`",
-            }
+        try:
+            project_id, dataset_id, table_id = _validate_bq_table_id(
+                scene_analysis_bq_table_id
+            )
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
         if not content_title:
             content_title = table_id
-        bq_client = bigquery.Client(project=PROJECT_ID)
+        bq_client = bigquery.Client(project=project_id)
         table_ref = bq_client.dataset(dataset_id).table(table_id)
 
         try:
