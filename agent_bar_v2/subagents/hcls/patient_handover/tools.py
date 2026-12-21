@@ -31,6 +31,24 @@ yaml.add_representer(
 )
 
 PATIENT_FILE_DIR = pathlib.Path(__file__).parent / "data"
+PATIENT_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z", re.ASCII)
+
+
+def _validate_patient_id(patient: str) -> str:
+    """Validates a patient ID against a strict allowlist regex."""
+    if not isinstance(patient, str) or not PATIENT_ID_RE.fullmatch(patient):
+        raise ValueError("Invalid patient ID.")
+    return patient
+
+
+def _resolve_patient_file(patient: str) -> pathlib.Path:
+    """Resolves a patient record file strictly inside PATIENT_FILE_DIR."""
+    safe_patient = _validate_patient_id(patient)
+    base_dir = PATIENT_FILE_DIR.resolve()
+    candidate = (base_dir / f"{safe_patient}.txt").resolve()
+    if not candidate.is_relative_to(base_dir) or candidate.parent != base_dir:
+        raise ValueError("Invalid patient ID.")
+    return candidate
 
 PATTERN = r"(\d{2}/\d{2}/\d{4})\^(\d{2}:\d{2}:\d{2})\^(.*)\^(.*)\^(.*)"
 MEDICAL_ORDERS_TEXT = "MEDICATION ORDERS"
@@ -50,24 +68,6 @@ GENERATION_CONFIG = types.GenerateContentConfig(
     top_p=0.95,
     candidate_count=1,
     system_instruction="""You are an expert in medical journaling and have in depth experience in creating medical documentation of patients admitted at your hospital. You will be given medical notes entered by doctors and nurses in the hospital management software. You always create accurate documentation based on the facts and information provided to you and never miss capturing any critical information""",
-    safety_settings=[
-        types.SafetySetting(
-            category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-            threshold=types.HarmBlockThreshold.BLOCK_NONE,
-        ),
-        types.SafetySetting(
-            category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-            threshold=types.HarmBlockThreshold.BLOCK_NONE,
-        ),
-        types.SafetySetting(
-            category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
-            threshold=types.HarmBlockThreshold.BLOCK_NONE,
-        ),
-        types.SafetySetting(
-            category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
-            threshold=types.HarmBlockThreshold.BLOCK_NONE,
-        ),
-    ],
 )
 
 
@@ -344,24 +344,29 @@ async def generate_shift_endorsement(
         The generated shift endorsement report.
     """
     try:
+        try:
+            safe_patient = _validate_patient_id(patient)
+        except ValueError:
+            return {"error": "Invalid patient ID."}
+
         patients_data = tool_context.state.get("patients")
         patient_content = None
         if not patients_data:
             # Fallback to local files
-            patient_file = PATIENT_FILE_DIR / f"{patient}.txt"
-            if patient_file.exists():
+            patient_file = _resolve_patient_file(safe_patient)
+            if patient_file.is_file():
                 patient_content = patient_file.read_text()
             else:
                 return {"error": "No patients data found in state and no local file."}
         else:
             patients = [x['name'].rsplit('/', 1)[1].replace('.txt', '') for x in patients_data]
-            if not any(pid == patient for pid in patients):
-                return {"error": f"Patient not found: {patient}"}
+            if not any(pid == safe_patient for pid in patients):
+                return {"error": f"Patient not found: {safe_patient}"}
             patient_content = tool_context.state.get("patient_data")
             if not patient_content:
                 # Try to load from file if not in state but in list
-                patient_file = PATIENT_FILE_DIR / f"{patient}.txt"
-                if patient_file.exists():
+                patient_file = _resolve_patient_file(safe_patient)
+                if patient_file.is_file():
                     patient_content = patient_file.read_text()
                 else:
                     return {"error": "Patient found in list but no data in state and no local file."}
@@ -382,10 +387,11 @@ async def generate_shift_endorsement(
             summary_model=tool_context.state["summary_model"],
             client=genai.Client(),
         )
-    # this is going to be hard
-        # patient_file = PATIENT_FILE_DIR / f"{patient}.txt"
 
-        inputs_filename = f"{patient}-{int(start_dt.timestamp())}-{int(end_dt.timestamp())}-raw-inputs.txt"
+        inputs_filename = (
+            f"{safe_patient}-{int(start_dt.timestamp())}"
+            f"-{int(end_dt.timestamp())}-raw-inputs.txt"
+        )
         _ = await tool_context.save_artifact(
             inputs_filename,
             artifact=types.Part(text=patient_content)
@@ -403,7 +409,10 @@ async def generate_shift_endorsement(
                 "response": summary_content.model_dump(mode="json", exclude_none=True),
             }
 
-        endorsement_filename = f"{patient}-{int(start_dt.timestamp())}-{int(end_dt.timestamp())}-endorsement.md"
+        endorsement_filename = (
+            f"{safe_patient}-{int(start_dt.timestamp())}"
+            f"-{int(end_dt.timestamp())}-endorsement.md"
+        )
         _ = await tool_context.save_artifact(
             endorsement_filename,
             artifact=types.Part.from_bytes(
