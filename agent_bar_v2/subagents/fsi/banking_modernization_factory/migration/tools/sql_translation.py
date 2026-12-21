@@ -13,8 +13,9 @@
 # limitations under the License.
 
 import os
+import re
 import traceback
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 import yaml
 from dotenv import load_dotenv
 from google.adk.tools import FunctionTool
@@ -23,6 +24,118 @@ from google.cloud import bigquery, bigquery_migration_v2, storage
 from vertexai.generative_models import GenerativeModel
 
 load_dotenv()
+
+_BUCKET_NAME_RE = re.compile(
+    r"\A[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]\Z", re.ASCII
+)
+_PROJECT_ID_RE = re.compile(
+    r"\A[a-z][a-z0-9-]{0,61}[a-z0-9]\Z", re.ASCII
+)
+_LOCATION_RE = re.compile(r"\A[a-z][a-z0-9-]{1,30}\Z", re.ASCII)
+
+
+def _get_allowed_project() -> str:
+    """Returns the server-configured GCP project ID (fail-closed if unset)."""
+    project_id = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+    if not project_id or not _PROJECT_ID_RE.fullmatch(project_id):
+        raise ValueError(
+            "GOOGLE_CLOUD_PROJECT is not configured or invalid."
+        )
+    return project_id
+
+
+def _get_allowed_buckets() -> set[str]:
+    """Returns allowlisted GCS buckets from MIGRATION_AGENT_ALLOWED_BUCKETS."""
+    raw = os.getenv("MIGRATION_AGENT_ALLOWED_BUCKETS", "")
+    buckets: set[str] = set()
+    for entry in raw.split(","):
+        cleaned = entry.strip()
+        if cleaned.startswith("gs://"):
+            cleaned = cleaned[5:]
+        cleaned = cleaned.strip("/")
+        if cleaned and _BUCKET_NAME_RE.fullmatch(cleaned):
+            buckets.add(cleaned)
+    return buckets
+
+
+def _validate_bucket_name(bucket_name: str, allowed_buckets: set[str]) -> str:
+    """Validates a GCS bucket name against format rules and the allowlist."""
+    if not allowed_buckets:
+        raise ValueError(
+            "MIGRATION_AGENT_ALLOWED_BUCKETS is not configured."
+        )
+    if not isinstance(bucket_name, str) or not bucket_name:
+        raise ValueError("Bucket name must be a non-empty string.")
+    if not _BUCKET_NAME_RE.fullmatch(bucket_name):
+        raise ValueError(f"Invalid GCS bucket name: {bucket_name!r}")
+    if bucket_name not in allowed_buckets:
+        raise ValueError(
+            f"GCS bucket '{bucket_name}' is not in the allowlist."
+        )
+    return bucket_name
+
+
+def _validate_blob_path(blob_path: str, allow_empty: bool = False) -> str:
+    """Validates a GCS object path/prefix against traversal and bad chars."""
+    if not isinstance(blob_path, str):
+        raise ValueError("GCS blob path must be a string.")
+    if not allow_empty and not blob_path:
+        raise ValueError("Destination blob name must not be empty.")
+    if not allow_empty and blob_path.startswith("/"):
+        raise ValueError("Destination blob name must not start with '/'.")
+    if "//" in blob_path:
+        raise ValueError("GCS blob path must not contain empty segments.")
+
+    candidates = [blob_path, unquote(blob_path), unquote(unquote(blob_path))]
+    for candidate in candidates:
+        if any(ch in candidate for ch in ("\x00", "\\", "\r", "\n")):
+            raise ValueError("GCS blob path contains forbidden characters.")
+        if candidate:
+            for segment in candidate.strip("/").split("/"):
+                if segment in (".", ".."):
+                    raise ValueError(
+                        "GCS blob path must not contain traversal segments."
+                    )
+    return blob_path
+
+
+def _validate_gcs_uri(
+    uri: str, allowed_buckets: set[str]
+) -> tuple[str, str, str]:
+    """Validates a gs:// URI against bucket allowlist and traversal checks."""
+    if not isinstance(uri, str) or not uri:
+        raise ValueError("GCS URI must be a non-empty string.")
+    if any(ch in uri for ch in ("\x00", "\\", "\r", "\n")) or any(
+        ch.isspace() for ch in uri
+    ):
+        raise ValueError("GCS URI contains forbidden characters.")
+
+    parsed = urlparse(uri)
+    if parsed.scheme != "gs":
+        raise ValueError("Invalid GCS path. Must start with 'gs://'.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or "@" in parsed.netloc
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("GCS URI contains disallowed URI components.")
+
+    bucket_name = _validate_bucket_name(parsed.netloc, allowed_buckets)
+    if "//" in parsed.path:
+        raise ValueError("GCS URI path must not contain empty segments.")
+    blob_path = parsed.path.lstrip("/")
+    _validate_blob_path(blob_path, allow_empty=True)
+
+    canonical_uri = (
+        f"gs://{bucket_name}/{blob_path}"
+        if parsed.path
+        else f"gs://{bucket_name}"
+    )
+    return bucket_name, blob_path, canonical_uri
 
 ANALYZE_SQL_PROMPT = """
 The following SQL code has been translated from Oracle to Google BigQuery.
@@ -60,18 +173,38 @@ def run_sql_translationapi(gcs_input_path, gcs_output_path, project_id, location
     """
     Submits a batch SQL translation job to Google Cloud BigQuery Migration Service.
     """
-    print(f"DEBUG: run_sql_translationapi called with:")
-    print(f"  gcs_input_path: {gcs_input_path}")
-    print(f"  gcs_output_path: {gcs_output_path}")
-    print(f"  project_id: {project_id}")
+    try:
+        allowed_project = _get_allowed_project()
+        if not isinstance(project_id, str) or project_id != allowed_project:
+            raise ValueError(
+                f"Project ID '{project_id}' is not allowed."
+            )
+        if not isinstance(location, str) or not _LOCATION_RE.fullmatch(
+            location
+        ):
+            raise ValueError(f"Invalid location: {location!r}")
+        allowed_buckets = _get_allowed_buckets()
+        _, _, canonical_input = _validate_gcs_uri(
+            gcs_input_path, allowed_buckets
+        )
+        _, _, canonical_output = _validate_gcs_uri(
+            gcs_output_path, allowed_buckets
+        )
+    except ValueError as e:
+        return f"Error: {e}"
+
+    print("DEBUG: run_sql_translationapi called with:")
+    print(f"  gcs_input_path: {canonical_input}")
+    print(f"  gcs_output_path: {canonical_output}")
+    print(f"  project_id: {allowed_project}")
     print(f"  location: {location}")
 
     client = bigquery_migration_v2.MigrationServiceClient()
-    parent = f"projects/{project_id}/locations/{location}"
+    parent = f"projects/{allowed_project}/locations/{location}"
 
     translation_config = bigquery_migration_v2.TranslationConfigDetails(
-        gcs_source_path=gcs_input_path,
-        gcs_target_path=gcs_output_path,
+        gcs_source_path=canonical_input,
+        gcs_target_path=canonical_output,
         source_dialect=bigquery_migration_v2.Dialect(
             oracle_dialect=bigquery_migration_v2.OracleDialect()
         ),
@@ -105,13 +238,14 @@ def parse_gcs_uri_and_find_errors(gcs_output_path):
     Returns a list of GCS URIs for the found error files.
     """
     try:
-        parsed_uri = urlparse(gcs_output_path)
-        if parsed_uri.scheme != 'gs':
-            return "Error: Invalid GCS path. Must start with 'gs://'"
-        
-        bucket_name = parsed_uri.netloc
-        prefix = parsed_uri.path.lstrip('/')
-        
+        allowed_buckets = _get_allowed_buckets()
+        bucket_name, prefix, _ = _validate_gcs_uri(
+            gcs_output_path, allowed_buckets
+        )
+    except ValueError as e:
+        return f"Error: {e}"
+
+    try:
         storage_client = storage.Client()
         bucket = storage_client.bucket(bucket_name)
         blobs = bucket.list_blobs(prefix=prefix)
@@ -203,11 +337,20 @@ def resolve_sql_error_with_gemini(
 def upload_to_gcs(bucket_name, destination_blob_name, source_content, content_type='text/plain'):
     """Uploads a string content to a GCS bucket."""
     try:
+        allowed_buckets = _get_allowed_buckets()
+        safe_bucket = _validate_bucket_name(bucket_name, allowed_buckets)
+        safe_blob = _validate_blob_path(
+            destination_blob_name, allow_empty=False
+        )
+    except ValueError as e:
+        return f"Error: {e}"
+
+    try:
         storage_client = storage.Client()
-        bucket = storage_client.bucket(bucket_name)
-        blob = bucket.blob(destination_blob_name)
+        bucket = storage_client.bucket(safe_bucket)
+        blob = bucket.blob(safe_blob)
         blob.upload_from_string(source_content, content_type=content_type)
-        return f"Content uploaded to gs://{bucket_name}/{destination_blob_name}"
+        return f"Content uploaded to gs://{safe_bucket}/{safe_blob}"
     except Exception as e:
         return f"Error uploading to GCS: {str(e)}"
 
